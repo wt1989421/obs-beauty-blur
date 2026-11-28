@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>OBS 美颜与背景虚化插件 (Beauty &amp; Blur)</title>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <options customize="never" require-scripts="false" hostArchitectures="x86_64,arm64"/>
+    <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="true"/>
+    <choices-outline>
+        <line choice="default">
+            <line choice="com.custom.obs-beauty-blur"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="com.custom.obs-beauty-blur" visible="false">
+        <pkg-ref id="com.custom.obs-beauty-blur"/>
+    </choice>
+    <pkg-ref id="com.custom.obs-beauty-blur" version="1.0.0" onConclusion="none">obs-beauty-blur-component.pkg</pkg-ref>
+</installer-gui-script>

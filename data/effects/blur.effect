@@ -1,0 +1,321 @@
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d blurred_image;
+uniform texture2d mask_image;
+
+uniform float2 texel_size;
+uniform float2 blur_dir;
+uniform float blur_radius;
+
+uniform float2 mask_texel_size;
+uniform float mask_threshold;
+uniform float mask_feather;
+
+uniform float2 focus_center;
+uniform float focus_radius;
+uniform float focus_softness;
+uniform float aspect_ratio;
+
+// Cinema Look & Color Grading uniforms
+uniform float style_preset;       // 0=Custom, 1=NaturalClean, 2=SonyCool, 3=WarmFilmic, 4=CreamySoft
+uniform float bloom_strength;     // Black Pro-Mist highlight halation [0..1]
+uniform float vignette_strength;  // Optical lens vignette [0..1]
+uniform float bokeh_strength;     // Background highlight bokeh boost [0..1]
+
+uniform float color_enabled;
+uniform float exposure_ev;        // [-1..+1]
+uniform float contrast_amt;       // [-0.5..+1.0]
+uniform float shadows_amt;        // [-0.5..+1.0]
+uniform float highlights_amt;     // [-1.0..+0.5]
+uniform float temperature_amt;    // [-1..+1]
+uniform float tint_amt;           // [-1..+1]
+uniform float saturation_amt;     // [-1..+1]
+uniform float deyellow_amt;       // [0..1]
+
+sampler_state textureSampler {
+	Filter    = Linear;
+	AddressU  = Clamp;
+	AddressV  = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv  = v_in.uv;
+	return v_out;
+}
+
+// Fast 5-tap linear-sampled separable Gaussian blur (9-tap quality at half the texture reads!)
+float4 PSGaussianBlur(VertData v_in) : TARGET
+{
+	float2 step_uv = blur_dir * texel_size * blur_radius;
+
+	float4 acc = image.Sample(textureSampler, v_in.uv) * 0.227027;
+	acc += (image.Sample(textureSampler, v_in.uv + step_uv * 1.384615) +
+	        image.Sample(textureSampler, v_in.uv - step_uv * 1.384615)) * 0.316216;
+	acc += (image.Sample(textureSampler, v_in.uv + step_uv * 3.230769) +
+	        image.Sample(textureSampler, v_in.uv - step_uv * 3.230769)) * 0.070270;
+
+	return acc;
+}
+
+float3 ApplyFilmicGrading(float3 col, float3 blur_col, float2 uv)
+{
+	// 1. Black Pro-Mist (1/8 cinematic highlight bloom/halation)
+	float eff_bloom = bloom_strength;
+	float eff_vig = vignette_strength;
+	float eff_exp = exposure_ev;
+	float eff_con = contrast_amt;
+	float eff_shd = shadows_amt;
+	float eff_hgl = highlights_amt;
+	float eff_tmp = temperature_amt;
+	float eff_tnt = tint_amt;
+	float eff_sat = saturation_amt;
+	float eff_dey = deyellow_amt;
+
+	// Apply style preset offsets cleanly on top of user adjustments
+	if (style_preset > 0.5 && style_preset < 1.5) {
+		// 1: Natural Clean (自然清透)
+		eff_con += 0.10;
+		eff_shd += 0.12;
+		eff_hgl -= 0.08;
+		eff_dey += 0.20;
+		eff_bloom += 0.10;
+	} else if (style_preset >= 1.5 && style_preset < 2.5) {
+		// 2: Sony Cool Cinema (清冷微单)
+		eff_tmp -= 0.16;
+		eff_tnt += 0.05;
+		eff_con += 0.18;
+		eff_shd += 0.08;
+		eff_hgl -= 0.14;
+		eff_sat -= 0.06;
+		eff_dey += 0.35;
+		eff_bloom += 0.15;
+		eff_vig += 0.15;
+	} else if (style_preset >= 2.5 && style_preset < 3.5) {
+		// 3: Warm Filmic (暖调电影)
+		eff_tmp += 0.16;
+		eff_con += 0.22;
+		eff_shd += 0.06;
+		eff_hgl -= 0.16;
+		eff_sat += 0.04;
+		eff_bloom += 0.24;
+		eff_vig += 0.22;
+	} else if (style_preset >= 3.5) {
+		// 4: Creamy Soft (奶油通透)
+		eff_exp += 0.08;
+		eff_con += 0.06;
+		eff_shd += 0.22;
+		eff_hgl -= 0.12;
+		eff_tnt += 0.08;
+		eff_dey += 0.25;
+		eff_bloom += 0.28;
+		eff_vig += 0.10;
+	}
+
+	if (eff_bloom > 0.001) {
+		float b_luma = dot(blur_col, float3(0.299, 0.587, 0.114));
+		float glow_w = smoothstep(0.45, 0.95, b_luma);
+		float3 bloom_add = blur_col * glow_w * (eff_bloom * 0.28);
+		// Soft screen-like bloom so highlights glow gently without clipping
+		col = clamp(col + bloom_add * (1.0 - col * 0.65), 0.0, 1.0);
+	}
+
+	if (color_enabled > 0.5 || style_preset > 0.5) {
+		// 2. Exposure EV
+		if (abs(eff_exp) > 0.001) {
+			col = clamp(col * exp2(eff_exp * 0.85), 0.0, 1.0);
+		}
+
+		// 3. Shadows & Highlights recovery
+		float luma = dot(col, float3(0.299, 0.587, 0.114));
+		if (abs(eff_shd) > 0.001) {
+			float sh_w = (1.0 - smoothstep(0.0, 0.55, luma));
+			col = clamp(col + col * (eff_shd * 0.45 * sh_w) + (eff_shd * 0.045 * sh_w), 0.0, 1.0);
+		}
+		if (abs(eff_hgl) > 0.001) {
+			float hi_w = smoothstep(0.45, 1.0, luma);
+			col = clamp(col + (eff_hgl * 0.22 * hi_w) * (1.0 - (1.0 - col) * 0.5), 0.0, 1.0);
+		}
+
+		// 4. Temperature (Cool <-> Warm) & Tint (Green <-> Magenta)
+		if (abs(eff_tmp) > 0.001 || abs(eff_tnt) > 0.001) {
+			col.r = clamp(col.r + eff_tmp * 0.09 + eff_tnt * 0.04, 0.0, 1.0);
+			col.g = clamp(col.g + eff_tmp * 0.015 - eff_tnt * 0.06, 0.0, 1.0);
+			col.b = clamp(col.b - eff_tmp * 0.10 + eff_tnt * 0.04, 0.0, 1.0);
+		}
+
+		// 5. De-Yellow (Indoor lighting clarity - removes muddy yellow/green cast)
+		if (eff_dey > 0.001) {
+			float yellow_amt = clamp(min(col.r, col.g) - col.b, 0.0, 1.0);
+			col.b = clamp(col.b + yellow_amt * (eff_dey * 0.24), 0.0, 1.0);
+			col.g = clamp(col.g - yellow_amt * (eff_dey * 0.05), 0.0, 1.0);
+		}
+
+		// 6. Filmic S-Curve Contrast (rich blacks, luminous midtones)
+		if (abs(eff_con) > 0.001) {
+			float3 s_curve = col * col * (3.0 - 2.0 * col);
+			if (eff_con > 0.0) {
+				col = lerp(col, s_curve, clamp(eff_con * 0.65, 0.0, 0.85));
+			} else {
+				col = lerp(col, float3(0.5, 0.5, 0.5), clamp(-eff_con * 0.45, 0.0, 0.5));
+			}
+		}
+
+		// 7. Split-tone Cinema Touch for SonyCool & WarmFilmic presets
+		if (style_preset >= 1.5 && style_preset < 2.5) {
+			// Subtle cool-teal shadow tint for Sony mirrorless look
+			float sh = 1.0 - smoothstep(0.0, 0.45, dot(col, float3(0.299, 0.587, 0.114)));
+			col.b = clamp(col.b + 0.025 * sh, 0.0, 1.0);
+		} else if (style_preset >= 2.5 && style_preset < 3.5) {
+			// Subtle teal shadows + warm golden highlights
+			float l = dot(col, float3(0.299, 0.587, 0.114));
+			float sh = 1.0 - smoothstep(0.0, 0.42, l);
+			float hi = smoothstep(0.52, 0.95, l);
+			col.b = clamp(col.b + 0.028 * sh - 0.018 * hi, 0.0, 1.0);
+			col.r = clamp(col.r + 0.022 * hi, 0.0, 1.0);
+		}
+
+		// 8. Saturation / Vibrance
+		if (abs(eff_sat) > 0.001) {
+			float l = dot(col, float3(0.299, 0.587, 0.114));
+			col = clamp(lerp(float3(l, l, l), col, 1.0 + eff_sat * 0.65), 0.0, 1.0);
+		}
+	}
+
+	// 9. Optical Lens Vignette (focuses eye on speaker)
+	if (eff_vig > 0.001) {
+		float2 d = (uv - float2(0.5, 0.48)) * float2(1.15, 1.0);
+		float dist = length(d);
+		float vig = 1.0 - smoothstep(0.42, 0.98, dist) * (eff_vig * 0.48);
+		col *= vig;
+	}
+
+	return clamp(col, 0.0, 1.0);
+}
+
+float3 EnhanceBokeh(float3 blurred)
+{
+	if (bokeh_strength <= 0.001)
+		return blurred;
+	float luma = dot(blurred, float3(0.299, 0.587, 0.114));
+	float hi = smoothstep(0.58, 0.95, luma);
+	return clamp(blurred + blurred * (hi * bokeh_strength * 0.35), 0.0, 1.0);
+}
+
+// Composite sharp foreground and blurred background using hardware-filtered AI person mask + Filmic Grading
+float4 PSCompositeAI(VertData v_in) : TARGET
+{
+	float4 sharp = image.Sample(textureSampler, v_in.uv);
+	float4 blurred = blurred_image.Sample(textureSampler, v_in.uv);
+
+	float m = mask_image.Sample(textureSampler, v_in.uv).r;
+	float feather = max(mask_feather, 0.01);
+	float fg = smoothstep(mask_threshold - feather, mask_threshold + feather, m);
+
+	float3 bg_col = EnhanceBokeh(blurred.rgb);
+	float3 mixed = lerp(bg_col, sharp.rgb, fg);
+	float3 graded = ApplyFilmicGrading(mixed, blurred.rgb, v_in.uv);
+	return float4(graded, sharp.a);
+}
+
+// Composite sharp center and blurred edges (pure GPU portrait focus blur) + Filmic Grading
+float4 PSCompositeRadial(VertData v_in) : TARGET
+{
+	float4 sharp = image.Sample(textureSampler, v_in.uv);
+	float4 blurred = blurred_image.Sample(textureSampler, v_in.uv);
+
+	float2 d = v_in.uv - focus_center;
+	d.x *= aspect_ratio;
+	float dist = length(d);
+
+	float soft = max(focus_softness, 0.01);
+	float fg = 1.0 - smoothstep(focus_radius, focus_radius + soft, dist);
+
+	float3 bg_col = EnhanceBokeh(blurred.rgb);
+	float3 mixed = lerp(bg_col, sharp.rgb, fg);
+	float3 graded = ApplyFilmicGrading(mixed, blurred.rgb, v_in.uv);
+	return float4(graded, sharp.a);
+}
+
+// Full-frame blur + Filmic Grading
+float4 PSCompositeFull(VertData v_in) : TARGET
+{
+	float4 blurred = blurred_image.Sample(textureSampler, v_in.uv);
+	float3 graded = ApplyFilmicGrading(blurred.rgb, blurred.rgb, v_in.uv);
+	return float4(graded, blurred.a);
+}
+
+// No background blur, apply Filmic Grading + Pro-Mist + Vignette directly
+float4 PSGradeOnly(VertData v_in) : TARGET
+{
+	float4 sharp = image.Sample(textureSampler, v_in.uv);
+	float4 blurred = blurred_image.Sample(textureSampler, v_in.uv);
+	float3 graded = ApplyFilmicGrading(sharp.rgb, blurred.rgb, v_in.uv);
+	return float4(graded, sharp.a);
+}
+
+float4 PSCopy(VertData v_in) : TARGET
+{
+	return image.Sample(textureSampler, v_in.uv);
+}
+
+technique Blur
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSGaussianBlur(v_in);
+	}
+}
+
+technique CompositeAI
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSCompositeAI(v_in);
+	}
+}
+
+technique CompositeRadial
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSCompositeRadial(v_in);
+	}
+}
+
+technique CompositeFull
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSCompositeFull(v_in);
+	}
+}
+
+technique GradeOnly
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSGradeOnly(v_in);
+	}
+}
+
+technique Copy
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSCopy(v_in);
+	}
+}

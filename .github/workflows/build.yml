@@ -1,0 +1,98 @@
+name: Build OBS Beauty & Blur Plugin (macOS & Windows)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch libobs headers & Windows import library
+        shell: pwsh
+        run: |
+          mkdir third_party -Force
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/obsproject/obs-studio.git third_party/obs-studio-headers
+          cd third_party/obs-studio-headers
+          git sparse-checkout set libobs
+          cd ../..
+
+          # Download OBS Studio Windows release to obtain obs.lib / obs.dll headers
+          $obsZip = "obs-studio.zip"
+          Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/releases/download/31.0.3/OBS-Studio-31.0.3-Windows.zip" -OutFile $obsZip
+          Expand-Archive -Path $obsZip -DestinationPath "third_party/obs-win" -Force
+
+          # Generate obs.lib from obs.dll using dumpbin + lib
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          cmd /c "`"$vcvars`" && dumpbin /EXPORTS third_party\obs-win\bin\64bit\obs.dll > exports.txt"
+          $lines = Get-Content exports.txt
+          $def = @("LIBRARY obs", "EXPORTS")
+          foreach ($line in $lines) {
+            if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') {
+              $def += "  $($Matches[1])"
+            }
+          }
+          $def | Set-Content -Encoding ASCII obs.def
+          mkdir third_party/libobs/lib -Force
+          cmd /c "`"$vcvars`" && lib /def:obs.def /out:third_party\libobs\lib\obs.lib /machine:x64"
+
+      - name: Download ONNX Runtime DirectML (supports AMD RX 560)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.19.2" -OutFile "ort-dml.zip"
+          Expand-Archive -Path "ort-dml.zip" -DestinationPath "third_party/onnxruntime" -Force
+
+      - name: Configure & Build (Windows x64)
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DOBS_LIB_DIR="${PWD}/third_party/libobs/lib" `
+            -DONNXRUNTIME_DIR="${PWD}/third_party/onnxruntime"
+          cmake --build build --config Release
+          cmake --install build --config Release --prefix dist/obs-beauty-blur-windows-x64
+
+      - name: Build Windows Installer (.exe)
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\windows\obs-beauty-blur.iss
+
+      - name: Upload Windows Artifacts (.exe + portable)
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-beauty-blur-windows-x64
+          path: |
+            dist/OBS-Beauty-Blur-1.0.0-Windows-x64-Setup.exe
+            dist/obs-beauty-blur-windows-x64
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch libobs headers
+        run: |
+          mkdir -p third_party
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/obsproject/obs-studio.git third_party/obs-studio-headers
+          (cd third_party/obs-studio-headers && git sparse-checkout set libobs)
+
+      - name: Configure & Build (macOS Universal with Apple Vision)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="x86_64;arm64"
+          cmake --build build -j
+          codesign --force --deep --sign - build/obs-beauty-blur.plugin
+          mkdir -p build/pkg-stage dist
+          cp -R build/obs-beauty-blur.plugin build/pkg-stage/obs-beauty-blur.plugin
+          pkgbuild --root build/pkg-stage --identifier "com.custom.obs-beauty-blur" --version "1.0.0" --install-location "/Library/Application Support/obs-studio/plugins" build/obs-beauty-blur-component.pkg
+          productbuild --distribution installer/macos/distribution.xml --resources installer/macos --package-path build dist/OBS-Beauty-Blur-1.0.0-macOS-Universal.pkg
+
+      - name: Upload macOS Installer (.pkg)
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-beauty-blur-macos-universal
+          path: dist/OBS-Beauty-Blur-1.0.0-macOS-Universal.pkg

@@ -1,0 +1,172 @@
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d mask_image;
+
+uniform float2 texel_size;
+uniform float beauty_enabled;
+uniform float has_mask;
+uniform float smooth_strength;
+uniform float skin_texture;
+uniform float whiten_strength;
+uniform float rosy_strength;
+uniform float sharpen_strength;
+
+sampler_state textureSampler {
+	Filter    = Linear;
+	AddressU  = Clamp;
+	AddressV  = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv  = v_in.uv;
+	return v_out;
+}
+
+float ComputeSkinWeight(float3 rgb)
+{
+	float luma = dot(rgb, float3(0.299, 0.587, 0.114));
+	float max_c = max(rgb.r, max(rgb.g, rgb.b));
+	float min_c = min(rgb.r, min(rgb.g, rgb.b));
+	float chroma = max_c - min_c;
+
+	float luma_w = smoothstep(0.11, 0.22, luma);
+	float chroma_w = smoothstep(0.015, 0.055, chroma);
+	float r_dom = smoothstep(-0.02, 0.02, rgb.r - rgb.g) * smoothstep(-0.01, 0.03, rgb.r - rgb.b);
+
+	float cb = -0.168736 * rgb.r - 0.331264 * rgb.g + 0.500000 * rgb.b + 0.5;
+	float cr =  0.500000 * rgb.r - 0.418688 * rgb.g - 0.081312 * rgb.b + 0.5;
+
+	float cb_w = smoothstep(0.26, 0.33, cb) * (1.0 - smoothstep(0.47, 0.54, cb));
+	float cr_w = smoothstep(0.49, 0.53, cr) * (1.0 - smoothstep(0.66, 0.74, cr));
+
+	float raw_skin = luma_w * chroma_w * r_dom * cb_w * cr_w;
+	return smoothstep(0.06, 0.38, raw_skin);
+}
+
+// Fast rational bilateral falloff (avoids expensive exp() on RX 560)
+float4 BilateralTap(float2 uv, float2 offset_px, float spatial_w, float3 center, float inv_sigma2)
+{
+	float3 s = image.Sample(textureSampler, uv + offset_px * texel_size).rgb;
+	float3 diff = s - center;
+	float dist2 = dot(diff, diff);
+	float w = spatial_w / (1.0 + dist2 * inv_sigma2);
+	return float4(s * w, w);
+}
+
+float4 PSBeauty(VertData v_in) : TARGET
+{
+	float4 orig = image.Sample(textureSampler, v_in.uv);
+	if (beauty_enabled < 0.5) {
+		return orig;
+	}
+
+	float3 center = orig.rgb;
+	float fg = 1.0;
+	if (has_mask > 0.5) {
+		fg = smoothstep(0.35, 0.65, mask_image.Sample(textureSampler, v_in.uv).r);
+	}
+
+	// Background pixels remain 100% untouched (early exit saves GPU fillrate)
+	if (fg < 0.005) {
+		return orig;
+	}
+
+	float skin_w = ComputeSkinWeight(center) * fg;
+	float3 result = center;
+
+	// Shared 4-neighbor sample for both micro-texture and eye clarity (saves 4 fetches/px)
+	bool need_detail = (skin_w > 0.005 && smooth_strength > 0.001 && skin_texture > 0.001) ||
+	                   (sharpen_strength > 0.001);
+	float3 avg4 = center;
+	if (need_detail) {
+		float3 n1 = image.Sample(textureSampler, v_in.uv + float2( 0.0, -1.0) * texel_size).rgb;
+		float3 s1 = image.Sample(textureSampler, v_in.uv + float2( 0.0,  1.0) * texel_size).rgb;
+		float3 e1 = image.Sample(textureSampler, v_in.uv + float2( 1.0,  0.0) * texel_size).rgb;
+		float3 w1 = image.Sample(textureSampler, v_in.uv + float2(-1.0,  0.0) * texel_size).rgb;
+		avg4 = (n1 + s1 + e1 + w1) * 0.25;
+	}
+
+	// 1. Ultra-Fast 8-Tap Wide Bilateral Skin Smoothing (optimized for RX 560)
+	if (skin_w > 0.005 && smooth_strength > 0.001) {
+		float s_curve = smooth_strength;
+		float r1 = 3.0 + s_curve * 4.5;
+		float r2 = 7.5 + s_curve * 10.5;
+		float d2 = r2 * 0.7071;
+
+		float sigma_color = 0.13 + s_curve * 0.28;
+		float inv_sigma2 = 1.0 / (sigma_color * sigma_color);
+
+		float center_w = lerp(0.85, 0.10, s_curve);
+		float4 acc = float4(center * center_w, center_w);
+
+		// Inner ring (4 cardinal taps)
+		acc += BilateralTap(v_in.uv, float2( r1, 0.0), 1.00, center, inv_sigma2);
+		acc += BilateralTap(v_in.uv, float2(-r1, 0.0), 1.00, center, inv_sigma2);
+		acc += BilateralTap(v_in.uv, float2(0.0,  r1), 1.00, center, inv_sigma2);
+		acc += BilateralTap(v_in.uv, float2(0.0, -r1), 1.00, center, inv_sigma2);
+
+		// Outer ring (4 wide diagonal taps)
+		acc += BilateralTap(v_in.uv, float2( d2,  d2), 0.78, center, inv_sigma2);
+		acc += BilateralTap(v_in.uv, float2(-d2,  d2), 0.78, center, inv_sigma2);
+		acc += BilateralTap(v_in.uv, float2( d2, -d2), 0.78, center, inv_sigma2);
+		acc += BilateralTap(v_in.uv, float2(-d2, -d2), 0.78, center, inv_sigma2);
+
+		float3 smoothed = acc.rgb / acc.a;
+
+		float hp_mag = length(center - smoothed);
+		float edge_keep = smoothstep(0.22, 0.45, hp_mag);
+
+		float blend = clamp(pow(s_curve, 0.85) * skin_w * (1.0 - edge_keep * 0.55), 0.0, 1.0);
+		result = lerp(center, smoothed, blend);
+
+		// Restore subtle micro skin grain (prevents plastic/wax look)
+		if (skin_texture > 0.001) {
+			float3 fine_hp = clamp(center - avg4, -0.025, 0.025);
+			result = clamp(result + fine_hp * (skin_texture * 0.65 * skin_w), 0.0, 1.0);
+		}
+	}
+
+	// 2. Skin-only Whitening / Soft Brightening
+	if (skin_w > 0.005 && whiten_strength > 0.001) {
+		float w_amt = whiten_strength * skin_w;
+		float3 lifted = result / (result + float3(1.0, 1.0, 1.0) - result * 0.55);
+		float3 bright = clamp(result + (1.0 - result) * result * (0.48 * w_amt) + 0.035 * w_amt, 0.0, 1.0);
+		result = lerp(result, lerp(bright, lifted, 0.15), w_amt);
+	}
+
+	// 3. Skin-only Rosiness / Healthy Warmth
+	if (skin_w > 0.005 && rosy_strength > 0.001) {
+		float luma = dot(result, float3(0.299, 0.587, 0.114));
+		float midtone = smoothstep(0.08, 0.35, luma) * (1.0 - smoothstep(0.75, 0.98, luma));
+		float r_amt = rosy_strength * skin_w * midtone;
+		result.r = clamp(result.r + 0.085 * r_amt, 0.0, 1.0);
+		result.g = clamp(result.g + 0.015 * r_amt, 0.0, 1.0);
+		result.b = clamp(result.b - 0.020 * r_amt, 0.0, 1.0);
+	}
+
+	// 4. Eye & Facial Feature Micro-Clarity (reuses avg4 -> zero extra texture reads!)
+	if (sharpen_strength > 0.001) {
+		float3 lap = (center - avg4) * 4.0;
+		float feature_mask = fg * (1.0 - skin_w * (0.35 + 0.60 * smooth_strength));
+		result = clamp(result + lap * (sharpen_strength * 0.42 * feature_mask), 0.0, 1.0);
+	}
+
+	return float4(result, orig.a);
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSBeauty(v_in);
+	}
+}
