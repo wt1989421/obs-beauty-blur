@@ -53,7 +53,7 @@ jobs:
       - name: Configure & Build (Windows x64)
         shell: pwsh
         run: |
-          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+          cmake -B build -A x64 `
             -DOBS_LIB_DIR="${PWD}/third_party/libobs/lib" `
             -DONNXRUNTIME_DIR="${PWD}/third_party/onnxruntime"
           cmake --build build --config Release
@@ -62,7 +62,17 @@ jobs:
       - name: Build Windows Installer (.exe)
         shell: pwsh
         run: |
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\windows\obs-beauty-blur.iss
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            foreach ($p in @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+              if (Test-Path $p) { $iscc = $p; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc installer\windows\obs-beauty-blur.iss
 
       - name: Upload Windows Installer (.exe)
         uses: actions/upload-artifact@v4
@@ -71,7 +81,7 @@ jobs:
           path: dist/OBS-Beauty-Blur-1.0.0-Windows-x64-Setup.exe
 
   build-macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
