@@ -1,10 +1,14 @@
-name: Build OBS Beauty & Blur Plugin (macOS & Windows)
+name: Build & Release OBS Beauty & Blur Installers (macOS & Windows)
 
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-windows:
@@ -21,12 +25,10 @@ jobs:
           git sparse-checkout set libobs
           cd ../..
 
-          # Download OBS Studio Windows release to obtain obs.lib / obs.dll headers
           $obsZip = "obs-studio.zip"
           Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/releases/download/31.0.3/OBS-Studio-31.0.3-Windows.zip" -OutFile $obsZip
           Expand-Archive -Path $obsZip -DestinationPath "third_party/obs-win" -Force
 
-          # Generate obs.lib from obs.dll using dumpbin + lib
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -property installationPath
           $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
@@ -62,13 +64,11 @@ jobs:
         run: |
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\windows\obs-beauty-blur.iss
 
-      - name: Upload Windows Artifacts (.exe + portable)
+      - name: Upload Windows Installer (.exe)
         uses: actions/upload-artifact@v4
         with:
-          name: obs-beauty-blur-windows-x64
-          path: |
-            dist/OBS-Beauty-Blur-1.0.0-Windows-x64-Setup.exe
-            dist/obs-beauty-blur-windows-x64
+          name: windows-installer
+          path: dist/OBS-Beauty-Blur-1.0.0-Windows-x64-Setup.exe
 
   build-macos:
     runs-on: macos-14
@@ -94,5 +94,38 @@ jobs:
       - name: Upload macOS Installer (.pkg)
         uses: actions/upload-artifact@v4
         with:
-          name: obs-beauty-blur-macos-universal
+          name: macos-installer
           path: dist/OBS-Beauty-Blur-1.0.0-macOS-Universal.pkg
+
+  publish-release:
+    needs: [ build-windows, build-macos ]
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows Installer
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: release-assets
+
+      - name: Download macOS Installer
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-installer
+          path: release-assets
+
+      - name: Publish Installers to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: "OBS 美颜与背景虚化插件 v1.0.0 (macOS & Windows 安装包)"
+          body: |
+            ## 直接下载安装（无需编译）
+
+            - **Windows 64位**：下载 `OBS-Beauty-Blur-1.0.0-Windows-x64-Setup.exe`，双击一路下一步即可安装（支持 AMD RX 560 DirectML 加速）。
+            - **macOS (Intel + Apple Silicon M系列通用)**：下载 `OBS-Beauty-Blur-1.0.0-macOS-Universal.pkg`，双击安装即可（如提示未验证开发者，右键 → 打开）。
+
+            安装完成后重启 **OBS Studio** → 右键摄像头来源 → 滤镜 → 添加 **「美颜与背景虚化 (Beauty & Blur)」**。
+          files: |
+            release-assets/OBS-Beauty-Blur-1.0.0-Windows-x64-Setup.exe
+            release-assets/OBS-Beauty-Blur-1.0.0-macOS-Universal.pkg
